@@ -274,6 +274,8 @@ struct NodeView<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     remark: Option<&'a str>,
     sort: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    songzhong: Option<SongzhongView<'a>>,
     swap_total: i64,
     total_rx: i64,
     total_tx: i64,
@@ -290,6 +292,23 @@ struct NodeView<'a> {
 struct Address<'a> {
     address: &'a str,
     source: &'a str,
+}
+
+/// One node's 送中 verdict, public on the same terms as `country`: statuses
+/// and country codes, never the addresses they were measured from -- those
+/// ride the `full` gate with the rest. Fields in sorted key order, like the
+/// parent view; the addresses are `None` outside the panel and skipped.
+#[derive(Serialize)]
+struct SongzhongView<'a> {
+    checked: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ip4: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ip6: Option<&'a str>,
+    v4: &'a str,
+    v4_region: &'a str,
+    v6: &'a str,
+    v6_region: &'a str,
 }
 
 /// A node's `metrics`: the latest report through the [`PUBLIC_METRICS`]
@@ -343,6 +362,7 @@ fn node_view<'a>(
     node: &'a Node,
     current: Option<&'a Agent>,
     traffic: &'a Traffic,
+    songzhong: Option<&'a crate::db::Songzhong>,
     full: bool,
     now: DateTime<Utc>,
     hub: &Zone,
@@ -364,6 +384,18 @@ fn node_view<'a>(
     // connected but not yet reporting, which is not a timestamp, so it falls
     // back to the stored value and "offline since" survives the gap.
     let last_seen = current.map(|a| a.last_seen).filter(|t| *t > 0).unwrap_or(node.last_seen);
+    // The node's 送中 verdict, public on the same terms as `country` below:
+    // statuses and country codes, never the addresses they were measured
+    // from -- those ride the `full` gate with the rest.
+    let songzhong_view = songzhong.map(|s| SongzhongView {
+        checked: s.checked,
+        ip4: full.then_some(s.ip4.as_str()),
+        ip6: full.then_some(s.ip6.as_str()),
+        v4: &s.v4,
+        v4_region: &s.v4_region,
+        v6: &s.v6,
+        v6_region: &s.v6_region,
+    });
     // Address and private notes never leave the panel. The token is not here at
     // all: the panel reads it from `node_token` as it shows the install command.
     let private = |value: &'a str| full.then_some(value);
@@ -451,6 +483,7 @@ fn node_view<'a>(
         public_remark: &node.public_remark,
         remark: private(&node.remark),
         sort: node.sort,
+        songzhong: songzhong_view,
         swap_total: live("swap_total", node.swap_total),
         total_rx: traffic.total_rx,
         total_tx: traffic.total_tx,
@@ -480,13 +513,24 @@ fn with_visible_nodes<T>(
     // Read before the agents' lock, as the two above are: a read of the
     // database can wait on a batch commit.
     let hub = app.db.hub_zone();
+    let songzhong = app.db.all_songzhong();
     let agents = app.agents.read().unwrap_or_else(|e| e.into_inner());
     let none = Traffic::default();
     let now = Utc::now();
     let views: Vec<_> = nodes
         .iter()
         .filter(|n| full || n.public)
-        .map(|n| node_view(n, agents.get(&n.id), traffic.get(&n.id).unwrap_or(&none), full, now, &hub))
+        .map(|n| {
+            node_view(
+                n,
+                agents.get(&n.id),
+                traffic.get(&n.id).unwrap_or(&none),
+                songzhong.get(&n.id),
+                full,
+                now,
+                &hub,
+            )
+        })
         .collect();
     Ok(f(&views))
 }

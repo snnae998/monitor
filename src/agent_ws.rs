@@ -839,6 +839,17 @@ fn dispatch(
                 report(app, node_id, parsed?, arrival)?;
             }
         }
+        "songzhong.result" => {
+            // A verdict the agent reached about its own egress. An
+            // off-shape frame is refused silently, like an unknown method:
+            // the check is advisory, and a session reporting good metrics
+            // must not die over a malformed extra.
+            if let Ok(params) = value() {
+                if let Some(entry) = crate::db::Songzhong::from_params(&params) {
+                    app.db.save_songzhong(node_id, &entry)?;
+                }
+            }
+        }
         "ping.result" if !session.admit_result(arrival.tick) => session.complain(
             node_id,
             format_args!(
