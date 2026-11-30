@@ -176,10 +176,11 @@ fn forwarded_proto(headers: &HeaderMap) -> Option<&str> {
 ///
 /// In this fork AGENT_REPO names the fork's agent, which carries the 送中
 /// self-check the stock agent does not have; the relay must serve it rather
-/// than upstream's build. HUB_REPO still names upstream, so the panel's hub
-/// update notices keep tracking upstream releases.
+/// than upstream's build. HUB_REPO names the fork's hub as well, so the
+/// panel's hub update notices track this fork's releases instead of
+/// offering upstream's build as an upgrade over the fork's own.
 pub const AGENT_REPO: &str = "snnae998/agent";
-pub const HUB_REPO: &str = "monitor-probe/monitor";
+pub const HUB_REPO: &str = "snnae998/monitor";
 
 /// The one-line installer pasted onto a new VPS.
 async fn install_script() -> Response {
