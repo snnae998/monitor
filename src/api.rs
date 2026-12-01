@@ -305,6 +305,8 @@ struct SongzhongView<'a> {
     ip4: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     ip6: Option<&'a str>,
+    play4: &'a str,
+    play6: &'a str,
     v4: &'a str,
     v4_region: &'a str,
     v6: &'a str,
@@ -391,6 +393,8 @@ fn node_view<'a>(
         checked: s.checked,
         ip4: full.then_some(s.ip4.as_str()),
         ip6: full.then_some(s.ip6.as_str()),
+        play4: &s.play4,
+        play6: &s.play6,
         v4: &s.v4,
         v4_region: &s.v4_region,
         v6: &s.v6,

@@ -1,6 +1,6 @@
 [package]
 name = "monitor-hub"
-version = "1.6.0-sz2"
+version = "1.6.0-sz3"
 edition = "2021"
 license = "MIT"
 description = "Lightweight server monitoring hub"

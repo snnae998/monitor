@@ -248,7 +248,8 @@ CREATE TABLE IF NOT EXISTS session (
 -- 送中 self-check results, one row per node, latest report only. Written by
 -- the agent (which alone can judge its own egress), read by the node list.
 -- Statuses are ok/cn/fail/none per stack; regions are the country YouTube
--- reported for that stack's egress.
+-- reported for that stack's egress. play4/play6 are the country name Google
+-- Play's storefront reported for the same egress ('' when unreported).
 CREATE TABLE IF NOT EXISTS songzhong (
   node_id   INTEGER PRIMARY KEY REFERENCES node(id) ON DELETE CASCADE,
   v4        TEXT    NOT NULL DEFAULT '',
@@ -257,6 +258,8 @@ CREATE TABLE IF NOT EXISTS songzhong (
   v6_region TEXT    NOT NULL DEFAULT '',
   ip4       TEXT    NOT NULL DEFAULT '',
   ip6       TEXT    NOT NULL DEFAULT '',
+  play4     TEXT    NOT NULL DEFAULT '',
+  play6     TEXT    NOT NULL DEFAULT '',
   checked   INTEGER NOT NULL DEFAULT 0
 );
 "#;
@@ -275,7 +278,7 @@ CREATE TABLE IF NOT EXISTS songzhong (
 /// cannot: `open` runs `SCHEMA` before migrating, and on an older file the
 /// column is not there yet. `an_upgraded_release_matches_a_fresh_database`
 /// holds every migration to these rules, starting from v1.0.0's schema.
-const SCHEMA_VERSION: i64 = 16;
+const SCHEMA_VERSION: i64 = 17;
 
 /// Adds a column older databases lack. A duplicate column indicates the
 /// migration has already run; every other error must propagate.
@@ -479,6 +482,12 @@ fn migrate_to_16(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+/// v17 adds the Play-country columns to `songzhong` (dual-signal reports).
+fn migrate_to_17(conn: &Connection) -> Result<()> {
+    add_column(conn, "songzhong", "play4 TEXT NOT NULL DEFAULT ''")?;
+    add_column(conn, "songzhong", "play6 TEXT NOT NULL DEFAULT ''")
+}
+
 /// Brings a database already in service up to `SCHEMA_VERSION` and stamps it.
 /// `from` is its current version, so a fresh file passes `SCHEMA_VERSION` and
 /// receives only the stamp.
@@ -539,6 +548,9 @@ fn migrate(conn: &Connection, from: i64) -> Result<()> {
     }
     if from < 16 {
         migrate_to_16(&tx)?;
+    }
+    if from < 17 {
+        migrate_to_17(&tx)?;
     }
     tx.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION}"))?;
     tx.commit()?;
@@ -746,6 +758,10 @@ pub struct Songzhong {
     pub v6_region: String,
     pub ip4: String,
     pub ip6: String,
+    /// Play's country name per stack; empty when the agent did not report
+    /// one (older agents, absent stack, storefront unreachable).
+    pub play4: String,
+    pub play6: String,
     pub checked: i64,
 }
 
@@ -772,6 +788,21 @@ impl Songzhong {
                 None
             }
         };
+        // Play country names are optional: agents before the dual-signal
+        // release omit them, and a storefront that would not load leaves
+        // them empty. A present-but-malformed name refuses the frame like
+        // any other off-shape field.
+        let play = |key: &str| -> Option<String> {
+            match p.get(key) {
+                None => Some(String::new()),
+                Some(v) => {
+                    let v = v.as_str()?;
+                    (v.len() <= 64
+                        && v.chars().all(|c| c.is_ascii_alphabetic() || c == ' ' || c == '-' || c == '\''))
+                    .then(|| v.to_owned())
+                }
+            }
+        };
         let checked = p.get("checked")?.as_i64().filter(|t| *t > 0)?;
         Some(Self {
             v4: status("v4")?,
@@ -780,6 +811,8 @@ impl Songzhong {
             v6_region: region("v6_region")?,
             ip4: addr("ip4")?,
             ip6: addr("ip6")?,
+            play4: play("play4")?,
+            play6: play("play6")?,
             checked,
         })
     }
@@ -1791,13 +1824,14 @@ impl Db {
     /// shows a node's current verdict, not a history of them.
     pub fn save_songzhong(&self, node_id: i64, s: &Songzhong) -> Result<()> {
         self.conn().execute(
-            "INSERT INTO songzhong (node_id, v4, v4_region, v6, v6_region, ip4, ip6, checked)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+            "INSERT INTO songzhong (node_id, v4, v4_region, v6, v6_region, ip4, ip6, play4, play6, checked)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
              ON CONFLICT(node_id) DO UPDATE SET
                v4 = excluded.v4, v4_region = excluded.v4_region,
                v6 = excluded.v6, v6_region = excluded.v6_region,
-               ip4 = excluded.ip4, ip6 = excluded.ip6, checked = excluded.checked",
-            params![node_id, s.v4, s.v4_region, s.v6, s.v6_region, s.ip4, s.ip6, s.checked],
+               ip4 = excluded.ip4, ip6 = excluded.ip6,
+               play4 = excluded.play4, play6 = excluded.play6, checked = excluded.checked",
+            params![node_id, s.v4, s.v4_region, s.v6, s.v6_region, s.ip4, s.ip6, s.play4, s.play6, s.checked],
         )?;
         Ok(())
     }
@@ -1807,7 +1841,7 @@ impl Db {
     pub fn all_songzhong(&self) -> HashMap<i64, Songzhong> {
         let conn = self.conn();
         let Ok(mut stmt) = conn
-            .prepare_cached("SELECT node_id, v4, v4_region, v6, v6_region, ip4, ip6, checked FROM songzhong")
+            .prepare_cached("SELECT node_id, v4, v4_region, v6, v6_region, ip4, ip6, play4, play6, checked FROM songzhong")
         else {
             return HashMap::new();
         };
@@ -1821,7 +1855,9 @@ impl Db {
                     v6_region: r.get(4)?,
                     ip4: r.get(5)?,
                     ip6: r.get(6)?,
-                    checked: r.get(7)?,
+                    play4: r.get(7)?,
+                    play6: r.get(8)?,
+                    checked: r.get(9)?,
                 },
             ))
         });
@@ -5013,7 +5049,8 @@ mod tests {
         let id = node(&db, 1);
         let good = serde_json::json!({
             "v4": "cn", "v4_region": "CN", "v6": "ok", "v6_region": "US",
-            "ip4": "203.0.113.7", "ip6": "", "checked": 1700000000,
+            "ip4": "203.0.113.7", "ip6": "", "play4": "China", "play6": "United States",
+            "checked": 1700000000,
         });
         let entry = Songzhong::from_params(&good).expect("a well-formed frame parses");
         db.save_songzhong(id, &entry).unwrap();
@@ -5021,7 +5058,23 @@ mod tests {
         let stored = &all[&id];
         assert_eq!(stored.v4, "cn");
         assert_eq!(stored.v6_region, "US");
+        assert_eq!(stored.play4, "China");
+        assert_eq!(stored.play6, "United States");
         assert_eq!(stored.checked, 1700000000);
+
+        // An older agent's frame carries no Play fields and still parses,
+        // with the countries empty rather than refused.
+        let legacy = serde_json::json!({
+            "v4": "ok", "v4_region": "US", "v6": "none", "v6_region": "",
+            "ip4": "", "ip6": "", "checked": 1700000001,
+        });
+        let legacy = Songzhong::from_params(&legacy).expect("a legacy frame parses");
+        assert_eq!(legacy.play4, "");
+        let bad_play = serde_json::json!({
+            "v4": "ok", "v4_region": "US", "v6": "none", "v6_region": "",
+            "ip4": "", "ip6": "", "play4": "<script>", "checked": 1700000001,
+        });
+        assert!(Songzhong::from_params(&bad_play).is_none());
 
         // A second report replaces the first: the panel shows the current
         // verdict, not a history.

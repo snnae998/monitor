@@ -1449,6 +1449,7 @@ mod tests {
             ip4: ip4.into(),
             ip6: ip6.into(),
             checked: 1,
+            ..Default::default()
         }
     }
 

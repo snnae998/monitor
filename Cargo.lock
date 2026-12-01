@@ -985,7 +985,7 @@ dependencies = [
 
 [[package]]
 name = "monitor-hub"
-version = "1.6.0-sz2"
+version = "1.6.0-sz3"
 dependencies = [
  "anyhow",
  "argon2",
