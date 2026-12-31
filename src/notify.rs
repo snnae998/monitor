@@ -588,33 +588,66 @@ struct SzState {
     /// IPv6 announced at reference level -- IPv4 deciding and clean -- and not
     /// yet read back as positively clean.
     v6_told: bool,
+    /// The stack that decides this node's 送中 state, once known: `Some(true)`
+    /// for IPv4, `Some(false)` for a pure-IPv6 node, `None` while neither has
+    /// been established. Sticky, so a check that merely fails to read IPv4
+    /// cannot promote IPv6 into the alarm (see `deciding`).
+    decides_v4: Option<bool>,
 }
 
-/// The stack whose verdict decides a node's 送中 state, as `(ipv4, status)`:
-/// IPv4 whenever it has a verdict, IPv6 only when IPv4 has none, as on a
-/// pure-IPv6 node. The status is empty when neither stack has one. The
-/// panel's rule, and the theme's.
-fn deciding(s: &Songzhong) -> (bool, &str) {
-    if s.v4 == "ok" || s.v4 == "cn" {
-        (true, s.v4.as_str())
-    } else if s.v6 == "ok" || s.v6 == "cn" {
-        (false, s.v6.as_str())
+/// A stack's verdict, or empty when the check read nothing conclusive
+/// (`fail`, `none`, or not reported yet).
+fn verdict(s: &str) -> &str {
+    if s == "ok" || s == "cn" {
+        s
     } else {
-        (true, "")
+        ""
     }
 }
 
 impl SzState {
+    /// The stack whose verdict decides a node's 送中 state, as
+    /// `(ipv4, status)`, updating which stack that is from this verdict.
+    ///
+    /// IPv4 decides whenever the node has IPv4 at all; IPv6 decides only on a
+    /// pure-IPv6 node, and is otherwise reference level. Which stack decides
+    /// is sticky rather than re-derived from each verdict: a round in which
+    /// the IPv4 check fails (`fail`) or reads no egress (`none`) is a round
+    /// with no IPv4 conclusion, not a node that became pure-IPv6, so it keeps
+    /// the previous deciding stack and reports no status until IPv4 reads
+    /// again. Deriving it per verdict instead turned a long-standing
+    /// reference-level IPv6 `cn` into a fresh 🚨 alarm the first round IPv4
+    /// failed to read. Pure-IPv6 is therefore recognised only before any
+    /// IPv4 has been seen -- `none` with no IPv4 address on a node that has
+    /// never reported one -- while a node that later gains an IPv4 verdict
+    /// switches to IPv4 deciding from that verdict on.
+    fn deciding<'a>(&mut self, s: &'a Songzhong) -> (bool, &'a str) {
+        if !verdict(&s.v4).is_empty() {
+            self.decides_v4 = Some(true);
+        } else if self.decides_v4.is_none() {
+            if s.v4 == "none" && s.ip4.is_empty() {
+                self.decides_v4 = Some(false);
+            } else if s.v4 == "fail" || !s.ip4.is_empty() {
+                // An IPv4 stack exists -- the check ran against it, or its
+                // address is known -- it just read nothing this round.
+                self.decides_v4 = Some(true);
+            }
+        }
+        match self.decides_v4 {
+            Some(false) => (false, verdict(&s.v6)),
+            _ => (true, verdict(&s.v4)),
+        }
+    }
+
     /// The state a stored verdict baselines to: what already stands is where
     /// things are, not news, but a recovery from it is.
     fn baseline(s: &Songzhong) -> Self {
-        let cn = deciding(s).1 == "cn";
-        SzState {
-            prev: Some(s.clone()),
-            alerted_v4: cn && s.v4 == "cn",
-            alerted_v6: cn && s.v6 == "cn",
-            v6_told: s.v4 == "ok" && s.v6 == "cn",
-        }
+        let mut state = SzState { prev: Some(s.clone()), ..Default::default() };
+        let cn = state.deciding(s).1 == "cn";
+        state.alerted_v4 = cn && s.v4 == "cn";
+        state.alerted_v6 = cn && s.v6 == "cn";
+        state.v6_told = s.v4 == "ok" && s.v6 == "cn";
+        state
     }
 
     /// One sweep over this node's new verdict: moves the state and returns
@@ -630,7 +663,7 @@ impl SzState {
             message,
             ..Default::default()
         };
-        let (v4_decides, status) = deciding(new);
+        let (v4_decides, status) = self.deciding(new);
         if status == "cn" {
             if !self.alerted_v4 && !self.alerted_v6 {
                 let stack = if v4_decides { "IPv4" } else { "IPv6" };
@@ -1545,6 +1578,89 @@ mod tests {
             told(&app, &mut watch),
             [("🚨 v6only 新送中".to_owned(), "IPv6 被 YouTube 判定为中国 CN".to_owned())]
         );
+    }
+
+    /// A round in which IPv4 reads nothing -- the check failed, or no IPv4
+    /// egress was read -- is not a node turning pure-IPv6: the deciding stack
+    /// stays IPv4, a long-standing reference-level IPv6 `cn` stays reference
+    /// level, and no 🚨 is raised for it. (Asirui-LV: IPv4 clean, IPv6 `cn`
+    /// for weeks, then one unread IPv4 round announced it as newly 送中.)
+    #[test]
+    fn songzhong_a_failed_ipv4_check_never_promotes_ipv6_to_the_alarm() {
+        let app = app();
+        with_channel(&app);
+        let id = node(&app, "ref", false, 0);
+        let mut watch = Watch::default();
+
+        verdict(&app, id, &sz("ok", "US", "cn", "CN", "192.0.2.1", "2001:db8::1"));
+        assert!(told(&app, &mut watch).is_empty(), "baseline: IPv6 cn already standing");
+        verdict(&app, id, &sz("fail", "", "cn", "CN", "192.0.2.1", "2001:db8::1"));
+        assert!(told(&app, &mut watch).is_empty(), "IPv4 unread: IPv6 stays reference level");
+        verdict(&app, id, &sz("none", "", "cn", "CN", "192.0.2.1", "2001:db8::1"));
+        assert!(told(&app, &mut watch).is_empty(), "no IPv4 egress read, address still known");
+        verdict(&app, id, &sz("none", "", "cn", "CN", "", "2001:db8::1"));
+        assert!(told(&app, &mut watch).is_empty(), "IPv4 seen before: not a pure-IPv6 node");
+        verdict(&app, id, &sz("ok", "US", "cn", "CN", "192.0.2.1", "2001:db8::1"));
+        assert!(told(&app, &mut watch).is_empty(), "IPv4 back clean: the reference was already told");
+        verdict(&app, id, &sz("ok", "US", "ok", "US", "192.0.2.1", "2001:db8::1"));
+        assert_eq!(
+            told(&app, &mut watch),
+            [("ℹ️ ref IPv6 已恢复".to_owned(), "判定 US".to_owned())],
+            "and its recovery is still the reference-level one"
+        );
+
+        // A first report that arrives mid-run with IPv4 unread is judged the
+        // same way: silence until IPv4 reads, then reference level.
+        let gap = node(&app, "gap", false, 0);
+        verdict(&app, gap, &sz("fail", "", "cn", "CN", "192.0.2.2", "2001:db8::2"));
+        assert!(told(&app, &mut watch).is_empty(), "first report, IPv4 unread: no alarm");
+        verdict(&app, gap, &sz("ok", "US", "cn", "CN", "192.0.2.2", "2001:db8::2"));
+        assert_eq!(
+            told(&app, &mut watch),
+            [("ℹ️ gap IPv6 送中".to_owned(), "仅参考，IPv4 判定 US 正常".to_owned())]
+        );
+    }
+
+    /// The stored verdict a hub restarts onto may itself be an unread-IPv4
+    /// round: it baselines as IPv4-deciding, so IPv4 reading clean afterwards
+    /// raises the reference notice, not an alarm and not a recovery.
+    #[test]
+    fn songzhong_a_baseline_with_ipv4_unread_still_decides_by_ipv4() {
+        let app = app();
+        with_channel(&app);
+        let id = node(&app, "ref", false, 0);
+        verdict(&app, id, &sz("fail", "", "cn", "CN", "192.0.2.1", "2001:db8::1"));
+        let mut watch = Watch::default();
+        assert!(told(&app, &mut watch).is_empty(), "the first sweep baselines silently");
+        verdict(&app, id, &sz("ok", "US", "cn", "CN", "192.0.2.1", "2001:db8::1"));
+        assert_eq!(
+            told(&app, &mut watch),
+            [("ℹ️ ref IPv6 送中".to_owned(), "仅参考，IPv4 判定 US 正常".to_owned())]
+        );
+        verdict(&app, id, &sz("fail", "", "cn", "CN", "192.0.2.1", "2001:db8::1"));
+        assert!(told(&app, &mut watch).is_empty(), "and a later unread round stays silent");
+    }
+
+    /// Pure-IPv6 keeps its alarm, including across an unread round: only a
+    /// positive `ok` recovers it, as on IPv4.
+    #[test]
+    fn songzhong_pure_ipv6_keeps_its_alarm_across_a_failed_check() {
+        let app = app();
+        with_channel(&app);
+        let id = node(&app, "v6only", false, 0);
+        let mut watch = Watch::default();
+
+        verdict(&app, id, &sz("none", "", "ok", "US", "", "2001:db8::1"));
+        assert!(told(&app, &mut watch).is_empty(), "baseline");
+        verdict(&app, id, &sz("none", "", "cn", "CN", "", "2001:db8::1"));
+        assert_eq!(
+            told(&app, &mut watch),
+            [("🚨 v6only 新送中".to_owned(), "IPv6 被 YouTube 判定为中国 CN".to_owned())]
+        );
+        verdict(&app, id, &sz("none", "", "fail", "", "", "2001:db8::1"));
+        assert!(told(&app, &mut watch).is_empty(), "a failed check is not a recovery");
+        verdict(&app, id, &sz("none", "", "ok", "US", "", "2001:db8::1"));
+        assert_eq!(told(&app, &mut watch), [("✅ v6only 已恢复".to_owned(), "未送中".to_owned())]);
     }
 
     #[test]
